@@ -10,6 +10,7 @@ from video_queue import VideoQueue
 CONFIG_FILE = "config.ini"
 CONFIG_IDLE_VIDEO_PATH = "idle_video_folder"
 CONFIG_GOOD_VIDEO_PATH = "good_video_folder"
+CONFIG_RECYCLED_VIDEO_PATH = "recycled_video_folder"
 CONFIG_BAD_VIDEO_PATH = "bad_video_folder"
 CONFIG_MQTT_HOST = "mqtt_host"
 CONFIG_MQTT_PORT = "mqtt_port"
@@ -21,9 +22,11 @@ CONFIG_DEBUG = "debug"
 
 
 class Volcano:
-    """Loops idle videos until an integer arrives over MQTT.
+    """Plays an idle video, then a follow-up video chosen by what MQTT sent meanwhile.
 
-    A number never seen before plays a "good" video; a repeat plays a "bad" one.
+    A number arriving during the idle video stops it right away: a number never
+    seen before plays a "good" video and a repeat plays a "recycled" one. If no
+    number arrives by the end of the idle video, a "bad" video plays.
     """
 
     def __init__(self, config_file=CONFIG_FILE):
@@ -33,6 +36,7 @@ class Volcano:
         self.debug_enabled = self.settings.getboolean(CONFIG_DEBUG, fallback=False)
         self.idle_videos = VideoQueue(self.settings[CONFIG_IDLE_VIDEO_PATH])
         self.good_videos = VideoQueue(self.settings[CONFIG_GOOD_VIDEO_PATH])
+        self.recycled_videos = VideoQueue(self.settings[CONFIG_RECYCLED_VIDEO_PATH])
         self.bad_videos = VideoQueue(self.settings[CONFIG_BAD_VIDEO_PATH])
         self.seen_numbers = set()
         # integers received from MQTT, filled by the MQTT network thread
@@ -82,8 +86,11 @@ class Volcano:
 
     # --- playback ---------------------------------------------------------
 
-    def play_video(self, path, interruptible):
-        """Play one video. If interruptible, an incoming MQTT number stops it."""
+    def play_video(self, path, interruptible=False):
+        """Play one video to the end, or until the window is closed.
+
+        If interruptible, an incoming MQTT number also stops it.
+        """
         self.debug(path)
         vid = Video(path)
         win = pygame.display.set_mode(vid.current_size, pygame.FULLSCREEN | pygame.SCALED)
@@ -99,24 +106,39 @@ class Volcano:
             pygame.time.wait(16)  # around 60 fps
         vid.close()
 
-    def videos_for(self, number):
-        if number in self.seen_numbers:
-            self.debug(f"{number}: seen before, bad")
+    def discard_incoming(self):
+        while True:
+            try:
+                self.debug(f"discarding number: {self.incoming.get_nowait()}")
+            except queue.Empty:
+                return
+
+    def next_queue(self):
+        """Pick the follow-up queue from the first waiting MQTT number, if any.
+
+        Called once the idle video has ended, either at its end or because a
+        number arrived. Any numbers after the first are discarded.
+        """
+        try:
+            number = self.incoming.get_nowait()
+        except queue.Empty:
+            self.debug("no number: bad")
             return self.bad_videos
+        self.discard_incoming()
+        if number in self.seen_numbers:
+            self.debug(f"{number}: seen before, recycled")
+            return self.recycled_videos
         self.seen_numbers.add(number)
         self.debug(f"{number}: new, good")
         return self.good_videos
 
     def step(self):
-        if self.incoming.empty():
-            self.play_video(self.idle_videos.next(), interruptible=True)
+        # only numbers that arrive during this idle video count
+        self.discard_incoming()
+        self.play_video(self.idle_videos.next(), interruptible=True)
         if self.quit_requested:
             return
-        try:
-            number = self.incoming.get_nowait()
-        except queue.Empty:
-            return
-        self.play_video(self.videos_for(number).next(), interruptible=False)
+        self.play_video(self.next_queue().next())
 
     def run(self):
         pygame.init()
