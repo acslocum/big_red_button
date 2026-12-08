@@ -9,4 +9,5 @@
 #conda activate
 #pip install pygame
 #pin install pyvidplayer2
+#pip install paho-mqtt
 #python3 ./button.py
