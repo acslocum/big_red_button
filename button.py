@@ -5,6 +5,7 @@ import paho.mqtt.client as mqtt
 import pygame
 from pyvidplayer2 import Video
 
+from fog_machine import FogMachine, find_ch340_device
 from video_queue import VideoQueue
 
 CONFIG_FILE = "config.ini"
@@ -18,6 +19,9 @@ CONFIG_MQTT_TOPIC = "mqtt_topic"
 CONFIG_MQTT_USERNAME = "mqtt_username"
 CONFIG_MQTT_PASSWORD = "mqtt_password"
 CONFIG_MQTT_TLS = "mqtt_tls"
+CONFIG_FOG_PORT = "fog_port"
+CONFIG_FOG_DURATION_MS = "fog_duration_ms"
+CONFIG_FOG_ATTEMPTS = "fog_attempts"
 CONFIG_DEBUG = "debug"
 
 
@@ -27,6 +31,7 @@ class Volcano:
     A number arriving during the idle video stops it right away: a number never
     seen before plays a "good" video and a repeat plays a "recycled" one. If no
     number arrives by the end of the idle video, a "bad" video plays.
+    Bad and recycled videos also run the fog machine.
     """
 
     def __init__(self, config_file=CONFIG_FILE):
@@ -43,10 +48,31 @@ class Volcano:
         self.incoming = queue.Queue()
         self.quit_requested = False
         self.mqtt_client = None
+        self.fog_duration_ms = self.settings.getint(CONFIG_FOG_DURATION_MS, fallback=3000)
+        self.fog_machine = self.init_fog_machine()
 
     def debug(self, value):
         if self.debug_enabled:
             print(value)
+
+    # --- fog machine -------------------------------------------------------
+
+    def init_fog_machine(self):
+        """Find the CH340 relay once at startup; the port is reopened for every command."""
+        port = self.settings.get(CONFIG_FOG_PORT, fallback="") or find_ch340_device()
+        if not port:
+            print("fog machine not found; continuing without fog")
+            return None
+        self.debug(f"fog machine on {port}")
+        return FogMachine(port, self.settings.getint(CONFIG_FOG_ATTEMPTS, fallback=5))
+
+    def start_fog(self):
+        if self.fog_machine is not None:
+            self.fog_machine.produceSmokeAsync(self.fog_duration_ms)
+
+    def stop_fog(self):
+        if self.fog_machine is not None:
+            self.fog_machine.closeRelay(False)
 
     # --- MQTT -------------------------------------------------------------
 
@@ -138,7 +164,10 @@ class Volcano:
         self.play_video(self.idle_videos.next(), interruptible=True)
         if self.quit_requested:
             return
-        self.play_video(self.next_queue().next())
+        videos = self.next_queue()
+        if videos is self.bad_videos or videos is self.recycled_videos:
+            self.start_fog()
+        self.play_video(videos.next())
 
     def run(self):
         pygame.init()
@@ -147,6 +176,7 @@ class Volcano:
             while not self.quit_requested:
                 self.step()
         finally:
+            self.stop_fog()
             self.stop_mqtt()
             pygame.quit()
 

@@ -10,4 +10,5 @@
 #pip install pygame
 #pin install pyvidplayer2
 #pip install paho-mqtt
+#pip install pyserial
 #python3 ./button.py

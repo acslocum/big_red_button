@@ -1,0 +1,360 @@
+"""Tests for the volcano branch: video queues, MQTT number handling, and the fog machine.
+
+Run from this directory with:  python3 -m unittest -v test_volcano
+
+pygame, pyvidplayer2, paho-mqtt and pyserial are replaced with stand-ins, so the
+tests need no display, broker, fog machine or installed packages. They build
+their own temporary video folders and config file instead of using videos/.
+"""
+import os
+import sys
+import tempfile
+import time
+import types
+import unittest
+
+
+# --- stand-ins for external libraries (installed before importing our modules) ---
+
+class FakeVideo:
+    """Plays for FRAMES frames. `script` maps (folder, frame) -> numbers to send over MQTT then."""
+
+    FRAMES = 10
+    script = {}
+    log = []
+    app = None
+
+    def __init__(self, path):
+        self.kind = os.path.basename(os.path.dirname(path))
+        self.frame = 0
+        self.active = True
+        self.stopped = False
+        self.current_size = (1, 1)
+
+    def draw(self, *args, **kwargs):
+        for number in FakeVideo.script.get((self.kind, self.frame), []):
+            FakeVideo.app.incoming.put(number)
+        self.frame += 1
+        if self.frame >= FakeVideo.FRAMES:
+            self.active = False
+        return False
+
+    def stop(self):
+        self.active = False
+        self.stopped = True
+
+    def close(self):
+        FakeVideo.log.append((self.kind, "cut" if self.stopped else "full"))
+
+
+class FakeSerial:
+    """Records relay commands. Set fail=True to make every write raise."""
+
+    writes = []
+    fail = False
+
+    def __init__(self, port, baud):
+        self.is_open = True
+
+    def open(self):
+        self.is_open = True
+
+    def close(self):
+        self.is_open = False
+
+    def write(self, data):
+        if FakeSerial.fail:
+            FakeSerial.writes.append("FAILED")
+            raise OSError("device unplugged")
+        FakeSerial.writes.append("ON" if data == b"\xa0\x01\x01\xa2" else "OFF")
+        return 4
+
+
+def install_stand_ins():
+    pygame = types.ModuleType("pygame")
+    pygame.QUIT = 256
+    pygame.FULLSCREEN = pygame.SCALED = 0
+    pygame.display = types.SimpleNamespace(set_mode=lambda *a: None, update=lambda: None)
+    pygame.event = types.SimpleNamespace(get=lambda: [])
+    pygame.time = types.SimpleNamespace(wait=lambda ms: None)
+    pygame.init = pygame.quit = lambda: None
+    sys.modules["pygame"] = pygame
+
+    sys.modules["pyvidplayer2"] = types.SimpleNamespace(Video=FakeVideo)
+
+    client = types.ModuleType("paho.mqtt.client")
+    client.Client = None
+    client.CallbackAPIVersion = types.SimpleNamespace(VERSION2=2)
+    sys.modules["paho"] = types.ModuleType("paho")
+    sys.modules["paho.mqtt"] = types.ModuleType("paho.mqtt")
+    sys.modules["paho.mqtt.client"] = client
+
+    list_ports = types.ModuleType("serial.tools.list_ports")
+    list_ports.comports = lambda: []
+    serial = types.ModuleType("serial")
+    serial.Serial = FakeSerial
+    serial.tools = types.ModuleType("serial.tools")
+    serial.tools.list_ports = list_ports
+    sys.modules["serial"] = serial
+    sys.modules["serial.tools"] = serial.tools
+    sys.modules["serial.tools.list_ports"] = list_ports
+
+
+install_stand_ins()
+
+import button  # noqa: E402
+import fog_machine  # noqa: E402
+from video_queue import VideoQueue  # noqa: E402
+
+
+def make_video_folders(root, names=("idle", "good", "recycled", "bad"), per_folder=2):
+    for name in names:
+        os.makedirs(os.path.join(root, name))
+        for i in range(per_folder):
+            open(os.path.join(root, name, f"{name}{i}.mp4"), "w").close()
+
+
+def write_config(root, **overrides):
+    settings = {
+        "idle_video_folder": os.path.join(root, "idle"),
+        "good_video_folder": os.path.join(root, "good"),
+        "recycled_video_folder": os.path.join(root, "recycled"),
+        "bad_video_folder": os.path.join(root, "bad"),
+        "mqtt_host": "localhost",
+        "mqtt_topic": "test",
+        "fog_port": "",
+        "fog_duration_ms": "100",
+        "fog_attempts": "5",
+        "debug": "False",
+    }
+    settings.update(overrides)
+    path = os.path.join(root, "config.ini")
+    with open(path, "w") as f:
+        for key, value in settings.items():
+            f.write(f"{key} = {value}\n")
+    return path
+
+
+class FakeMessage:
+    def __init__(self, payload):
+        self.payload = payload
+
+
+# --- tests ---
+
+class VideoQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_plays_every_video_once_before_repeating(self):
+        make_video_folders(self.root, names=("v",), per_folder=4)
+        q = VideoQueue(os.path.join(self.root, "v"))
+        first_round = [q.next() for _ in range(4)]
+        second_round = [q.next() for _ in range(4)]
+        self.assertEqual(len(set(first_round)), 4)
+        self.assertEqual(set(first_round), set(second_round))
+
+    def test_never_repeats_a_video_across_a_reshuffle(self):
+        make_video_folders(self.root, names=("v",), per_folder=2)
+        q = VideoQueue(os.path.join(self.root, "v"))
+        played = [q.next() for _ in range(200)]
+        for previous, current in zip(played, played[1:]):
+            self.assertNotEqual(previous, current)
+
+    def test_single_video_folder_repeats_that_video(self):
+        make_video_folders(self.root, names=("v",), per_folder=1)
+        q = VideoQueue(os.path.join(self.root, "v"))
+        self.assertEqual(q.next(), q.next())
+
+    def test_empty_folder_raises(self):
+        os.makedirs(os.path.join(self.root, "empty"))
+        with self.assertRaises(FileNotFoundError):
+            VideoQueue(os.path.join(self.root, "empty")).next()
+
+
+class VolcanoTestCase(unittest.TestCase):
+    """Builds a Volcano with temporary folders and a fake fog machine on /dev/fake."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        make_video_folders(self.root)
+        FakeVideo.script = {}
+        FakeVideo.log = []
+        FakeSerial.writes = []
+        FakeSerial.fail = False
+        self.original_find = button.find_ch340_device
+        button.find_ch340_device = lambda: "/dev/fake"
+        self.app = button.Volcano(write_config(self.root))
+        FakeVideo.app = self.app
+
+    def tearDown(self):
+        button.find_ch340_device = self.original_find
+        self.tmp.cleanup()
+
+    def step(self, script=None):
+        """Run one idle + follow-up cycle and return [(folder, 'cut'|'full'), ...]."""
+        FakeVideo.script = script or {}
+        FakeVideo.log = []
+        self.app.step()
+        return FakeVideo.log
+
+    def wait_for_fog(self):
+        thread = self.app.fog_machine.smoke_thread
+        if thread is not None:
+            thread.join(timeout=5)
+
+
+class MqttMessageTests(VolcanoTestCase):
+    def received(self):
+        numbers = []
+        while not self.app.incoming.empty():
+            numbers.append(self.app.incoming.get_nowait())
+        return numbers
+
+    def test_integer_payloads_are_queued(self):
+        for payload in (b"5", b" 7\n", b"-3"):
+            self.app.on_message(None, None, FakeMessage(payload))
+        self.assertEqual(self.received(), [5, 7, -3])
+
+    def test_non_integer_payloads_are_ignored(self):
+        for payload in (b"abc", b"", b"4.5", b"\xff"):
+            self.app.on_message(None, None, FakeMessage(payload))
+        self.assertEqual(self.received(), [])
+
+
+class PlaybackTests(VolcanoTestCase):
+    def test_new_number_interrupts_idle_and_plays_good(self):
+        self.assertEqual(self.step({("idle", 3): [5]}), [("idle", "cut"), ("good", "full")])
+
+    def test_repeated_number_interrupts_idle_and_plays_recycled(self):
+        self.step({("idle", 3): [5]})
+        self.assertEqual(self.step({("idle", 3): [5]}), [("idle", "cut"), ("recycled", "full")])
+
+    def test_no_number_plays_whole_idle_then_bad(self):
+        self.assertEqual(self.step(), [("idle", "full"), ("bad", "full")])
+
+    def test_only_first_number_of_a_burst_counts(self):
+        self.assertEqual(self.step({("idle", 2): [8, 9]}), [("idle", "cut"), ("good", "full")])
+        self.assertEqual(self.app.seen_numbers, {8})
+        self.assertTrue(self.app.incoming.empty())
+
+    def test_numbers_during_follow_up_videos_are_ignored(self):
+        during_follow_up = {(kind, 4): [6] for kind in ("good", "recycled", "bad")}
+        self.step(during_follow_up)
+        self.assertEqual(self.step(), [("idle", "full"), ("bad", "full")])
+        self.assertNotIn(6, self.app.seen_numbers)
+
+    def test_numbers_queued_before_idle_starts_are_ignored(self):
+        self.app.incoming.put(5)
+        self.assertEqual(self.step(), [("idle", "full"), ("bad", "full")])
+        self.assertEqual(self.app.seen_numbers, set())
+
+
+class FogTests(VolcanoTestCase):
+    def test_bad_video_runs_fog(self):
+        self.step()
+        self.wait_for_fog()
+        self.assertEqual(FakeSerial.writes, ["ON", "OFF"])
+
+    def test_recycled_video_runs_fog(self):
+        self.step({("idle", 3): [5]})
+        self.wait_for_fog()
+        FakeSerial.writes = []
+        self.step({("idle", 3): [5]})
+        self.wait_for_fog()
+        self.assertEqual(FakeSerial.writes, ["ON", "OFF"])
+
+    def test_good_video_does_not_run_fog(self):
+        self.step({("idle", 3): [5]})
+        self.wait_for_fog()
+        self.assertEqual(FakeSerial.writes, [])
+
+    def test_fog_does_not_block_the_video(self):
+        self.app.fog_duration_ms = 1000
+        started = time.monotonic()
+        self.step()
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.wait_for_fog()
+        self.assertEqual(FakeSerial.writes, ["ON", "OFF"])
+
+    def test_fog_duration_comes_from_config(self):
+        self.assertEqual(self.app.fog_duration_ms, 100)
+
+    def test_fog_attempts_comes_from_config(self):
+        app = button.Volcano(write_config(self.root, fog_attempts="3"))
+        self.assertEqual(app.fog_machine.attempts, 3)
+
+    def test_fog_port_in_config_skips_detection(self):
+        button.find_ch340_device = lambda: self.fail("should not search for the device")
+        app = button.Volcano(write_config(self.root, fog_port="/dev/configured"))
+        self.assertEqual(app.fog_machine.port_name, "/dev/configured")
+
+    def test_missing_fog_machine_still_plays_videos(self):
+        button.find_ch340_device = lambda: None
+        app = button.Volcano(write_config(self.root))
+        FakeVideo.app = app
+        self.assertIsNone(app.fog_machine)
+        FakeVideo.log = []
+        app.step()
+        self.assertEqual(FakeVideo.log, [("idle", "full"), ("bad", "full")])
+
+
+class FogMachineTests(unittest.TestCase):
+    def setUp(self):
+        FakeSerial.writes = []
+        FakeSerial.fail = False
+
+    def test_command_sent_once_when_it_succeeds(self):
+        fog_machine.FogMachine("/dev/fake").closeRelay(True)
+        self.assertEqual(FakeSerial.writes, ["ON"])
+
+    def test_on_gives_up_after_configured_attempts(self):
+        FakeSerial.fail = True
+        fog_machine.FogMachine("/dev/fake", attempts=5).closeRelay(True)
+        self.assertEqual(FakeSerial.writes, ["FAILED"] * 5)
+
+    def test_off_gives_up_after_configured_attempts(self):
+        FakeSerial.fail = True
+        fog_machine.FogMachine("/dev/fake", attempts=5).closeRelay(False)
+        self.assertEqual(FakeSerial.writes, ["FAILED"] * 5)
+
+    def test_default_attempts_is_five(self):
+        self.assertEqual(fog_machine.FogMachine("/dev/fake").attempts, 5)
+
+    def test_async_smoke_is_ignored_while_already_smoking(self):
+        fog = fog_machine.FogMachine("/dev/fake")
+        fog.produceSmokeAsync(200)
+        fog.produceSmokeAsync(200)
+        fog.smoke_thread.join(timeout=5)
+        self.assertEqual(FakeSerial.writes, ["ON", "OFF"])
+
+
+class FindCh340Tests(unittest.TestCase):
+    def find_with(self, *ports):
+        sys.modules["serial.tools.list_ports"].comports = lambda: list(ports)
+        return fog_machine.find_ch340_device()
+
+    @staticmethod
+    def port(device, description, vid=None, pid=None):
+        return types.SimpleNamespace(device=device, description=description, vid=vid, pid=pid,
+                                     manufacturer="", hwid="")
+
+    def test_finds_by_usb_id(self):
+        found = self.find_with(self.port("/dev/other", "Bluetooth"),
+                               self.port("/dev/ttyUSB0", "something", 0x1A86, 0x7523))
+        self.assertEqual(found, "/dev/ttyUSB0")
+
+    def test_finds_by_description(self):
+        self.assertEqual(self.find_with(self.port("/dev/ttyUSB1", "USB Serial")), "/dev/ttyUSB1")
+
+    def test_returns_none_when_absent(self):
+        self.assertIsNone(self.find_with(self.port("/dev/other", "Bluetooth")))
+
+
+if __name__ == "__main__":
+    unittest.main()
