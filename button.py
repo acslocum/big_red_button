@@ -4,18 +4,33 @@ import glob
 import random
 import configparser
 
+from gpiozero import OutputDevice
+
 kill_process = False
 button_pushed = False
 idle_is_playing = True
 video_queue = []
 CONFIG_VIDEO_PATH = "video_folder"
 CONFIG_IDLE_VIDEO_NAME = "idle_video"
+CONFIG_OUTPUT_PIN = "output_pin"
 config = None
+output_pin = None
 
 def read_configuration():
     config_ini = configparser.ConfigParser(allow_unnamed_section=True)
     config_ini.read("config.ini")
     return config_ini
+
+def init_output_pin():
+    global output_pin
+    pin = config[configparser.UNNAMED_SECTION].getint(CONFIG_OUTPUT_PIN, fallback=17)
+    output_pin = OutputDevice(pin, initial_value=False)
+
+def set_output_pin(high):
+    if high:
+        output_pin.on()
+    else:
+        output_pin.off()
 
 def debug(value):
     if config[configparser.UNNAMED_SECTION].getboolean("debug"):
@@ -32,6 +47,8 @@ def play_video(video):
     # pygame.display.set_caption(vid.name)
     while vid.active:
         key = None
+        if idle_is_playing == False:
+            set_output_pin(True)
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 vid.stop()
@@ -44,6 +61,7 @@ def play_video(video):
         pygame.time.wait(16) # around 60 fps
     # close video when done
     vid.close()
+    set_output_pin(False)
 
 def video_directory():
     global config
@@ -90,6 +108,7 @@ def run():
     global idle_is_playing
     global config
     config = read_configuration()
+    init_output_pin()
     pygame.init()
     idle_is_playing = True
     while kill_process == False:
