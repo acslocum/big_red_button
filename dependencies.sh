@@ -11,7 +11,6 @@
 
 #python3 -m venv .
 #pip install pygame
-#pin install pyvidplayer2
 #pip install gpiozero
 #pip install lgpio
 #edit start_button.sh to bin/python
