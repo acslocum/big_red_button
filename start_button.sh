@@ -32,7 +32,7 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON="bin/python"
 
 # Seconds to wait before relaunching after button.py exits or crashes.
-RESTART_DELAY=5
+RESTART_DELAY=10
 
 cd "$APP_DIR" || exit 1
 

@@ -1,8 +1,9 @@
 import configparser
 import threading
+import time
 
 import pygame
-from gpiozero import Button, OutputDevice
+from gpiozero import LED, Button, OutputDevice
 
 from video_queue import VideoQueue
 
@@ -11,6 +12,7 @@ CONFIG_SOUND_PATH = "sound_folder"
 CONFIG_DEBUG = "debug"
 CONFIG_OUTPUT_PIN = "output_pin"
 CONFIG_BUTTON_PIN = "button_pin"
+CONFIG_LIGHT_PIN = "light_pin"
 CONFIG_PINS_ENABLED = "pins_enabled"
 
 
@@ -31,6 +33,12 @@ class BigRedButton:
             # button wired between the pin and ground; gpiozero turns on the internal pull-up
             self.button = Button(settings.getint(CONFIG_BUTTON_PIN), bounce_time=0.05)
             self.button.when_pressed = self.gpio_pressed.set
+            # light in the button: always on, except one off-blink at startup to show the app is ready
+            self.light = LED(settings.getint(CONFIG_LIGHT_PIN, fallback=4), initial_value=True)
+            time.sleep(0.5)
+            self.light.off()
+            time.sleep(0.5)
+            self.light.on()
         self.quit_requested = False
 
     def debug(self, value):
