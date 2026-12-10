@@ -22,8 +22,8 @@ class BigRedButton:
         self.debug_enabled = settings.getboolean(CONFIG_DEBUG, fallback=False)
         self.sounds = VideoQueue(settings[CONFIG_SOUND_PATH], pattern="*.mp3")
         self.pins_enabled = settings[CONFIG_PINS_ENABLED]
-        # if self.pins_enabled:
-        #     self.output_pin = OutputDevice(settings.getint(CONFIG_OUTPUT_PIN, fallback=17), initial_value=False)
+        if self.pins_enabled:
+            self.output_pin = OutputDevice(settings.getint(CONFIG_OUTPUT_PIN, fallback=17), initial_value=False)
         self.quit_requested = False
 
     def debug(self, value):
@@ -53,16 +53,16 @@ class BigRedButton:
         self.debug(path)
         pygame.mixer.music.load(path)
         pygame.mixer.music.play()
-        # if self.pins_enabled:
-        #     self.output_pin.on()
+        if self.pins_enabled:
+            self.output_pin.on()
         while pygame.mixer.music.get_busy() and not self.quit_requested:
             self.read_events()
             pygame.time.wait(16)
             # self.debug("in loop")
         pygame.mixer.music.stop()
         self.debug("done")
-        # if self.pins_enabled:
-        #     self.output_pin.off()
+        if self.pins_enabled:
+            self.output_pin.off()
 
     def step(self):
         if self.wait_for_button():
@@ -71,7 +71,7 @@ class BigRedButton:
     def run(self):
         pygame.init()
         # a window is still needed: pygame only receives key presses through one
-        win = pygame.display.set_mode((800, 600))
+        win = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
         win.fill((0, 0, 0))
         pygame.display.update()
         try:
