@@ -28,7 +28,8 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Python to run button.py with. With conda, use the environment's python, e.g.
 #   PYTHON="$HOME/miniforge3/bin/python3"
 #   PYTHON="$HOME/miniforge3/envs/<env name>/bin/python3"
-PYTHON="python3"
+# to set this up (and run pip), you need to python3 -m venv . from this directory
+PYTHON="bin/python"
 
 # Seconds to wait before relaunching after button.py exits or crashes.
 RESTART_DELAY=5
