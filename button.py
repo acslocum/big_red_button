@@ -79,8 +79,10 @@ class BigRedButton:
 
     def run(self):
         pygame.init()
-        # the window is only needed for key presses (e.g. over VNC); the GPIO button works without it
-        win = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        # small window, only needed for key presses (e.g. over VNC or on a mac):
+        # click it, then press any key. The GPIO button works without it.
+        pygame.display.set_caption("big red button")
+        win = pygame.display.set_mode((320, 240))
         win.fill((0, 0, 0))
         pygame.display.update()
         try:
