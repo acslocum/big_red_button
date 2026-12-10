@@ -1,7 +1,8 @@
 import configparser
+import threading
 
 import pygame
-from gpiozero import OutputDevice
+from gpiozero import Button, OutputDevice
 
 from video_queue import VideoQueue
 
@@ -9,6 +10,7 @@ CONFIG_FILE = "config.ini"
 CONFIG_SOUND_PATH = "sound_folder"
 CONFIG_DEBUG = "debug"
 CONFIG_OUTPUT_PIN = "output_pin"
+CONFIG_BUTTON_PIN = "button_pin"
 CONFIG_PINS_ENABLED = "pins_enabled"
 
 
@@ -21,14 +23,19 @@ class BigRedButton:
         settings = config[configparser.UNNAMED_SECTION]
         self.debug_enabled = settings.getboolean(CONFIG_DEBUG, fallback=False)
         self.sounds = VideoQueue(settings[CONFIG_SOUND_PATH], pattern="*.mp3")
-        self.pins_enabled = settings[CONFIG_PINS_ENABLED]
+        self.pins_enabled = settings.getboolean(CONFIG_PINS_ENABLED, fallback=True)
+        # set from gpiozero's thread when the GPIO button is pressed
+        self.gpio_pressed = threading.Event()
         if self.pins_enabled:
             self.output_pin = OutputDevice(settings.getint(CONFIG_OUTPUT_PIN, fallback=17), initial_value=False)
+            # button wired between the pin and ground; gpiozero turns on the internal pull-up
+            self.button = Button(settings.getint(CONFIG_BUTTON_PIN), bounce_time=0.05)
+            self.button.when_pressed = self.gpio_pressed.set
         self.quit_requested = False
 
     def debug(self, value):
         if self.debug_enabled:
-            print(value)
+            print(value, flush=True)
 
     def read_events(self):
         """Read pending events; returns True if the button (any key) was pressed."""
@@ -41,9 +48,11 @@ class BigRedButton:
         return pressed
 
     def wait_for_button(self):
-        """Wait until a key is pressed. Returns False if the window was closed instead."""
+        """Wait for the GPIO button or a key press. Returns False if the window was closed instead."""
+        # ignore GPIO presses that happened while the last sound was playing
+        self.gpio_pressed.clear()
         while not self.quit_requested:
-            if self.read_events():
+            if self.read_events() or self.gpio_pressed.is_set():
                 return True
             pygame.time.wait(16)
         return False
@@ -70,7 +79,7 @@ class BigRedButton:
 
     def run(self):
         pygame.init()
-        # a window is still needed: pygame only receives key presses through one
+        # the window is only needed for key presses (e.g. over VNC); the GPIO button works without it
         win = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
         win.fill((0, 0, 0))
         pygame.display.update()
