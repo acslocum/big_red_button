@@ -33,7 +33,8 @@ class BigRedButton:
             # button wired between the pin and ground; gpiozero turns on the internal pull-up
             self.button = Button(settings.getint(CONFIG_BUTTON_PIN), bounce_time=0.05)
             self.button.when_pressed = self.gpio_pressed.set
-            # light in the button: always on, except one off-blink at startup to show the app is ready
+            # light in the button: on while waiting for a press, off while a sound plays,
+            # with one off-blink at startup to show the app is ready
             self.light = LED(settings.getint(CONFIG_LIGHT_PIN, fallback=4), initial_value=True)
             time.sleep(0.5)
             self.light.off()
@@ -72,6 +73,7 @@ class BigRedButton:
         pygame.mixer.music.play()
         if self.pins_enabled:
             self.output_pin.on()
+            self.light.off()
         while pygame.mixer.music.get_busy() and not self.quit_requested:
             self.read_events()
             pygame.time.wait(16)
@@ -80,6 +82,7 @@ class BigRedButton:
         self.debug("done")
         if self.pins_enabled:
             self.output_pin.off()
+            self.light.on()
 
     def step(self):
         if self.wait_for_button():
