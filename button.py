@@ -1,9 +1,8 @@
 import configparser
 import threading
-import time
 
 import pygame
-from gpiozero import LED, Button, OutputDevice
+from gpiozero import Button, OutputDevice
 
 from video_queue import VideoQueue
 
@@ -12,8 +11,8 @@ CONFIG_SOUND_PATH = "sound_folder"
 CONFIG_DEBUG = "debug"
 CONFIG_OUTPUT_PIN = "output_pin"
 CONFIG_BUTTON_PIN = "button_pin"
-CONFIG_LIGHT_PIN = "light_pin"
 CONFIG_PINS_ENABLED = "pins_enabled"
+CONFIG_OUTPUT_STOP_SECONDS = "output_stop_seconds"
 
 
 class BigRedButton:
@@ -26,6 +25,8 @@ class BigRedButton:
         self.debug_enabled = settings.getboolean(CONFIG_DEBUG, fallback=False)
         self.sounds = VideoQueue(settings[CONFIG_SOUND_PATH], pattern="*.mp3")
         self.pins_enabled = settings.getboolean(CONFIG_PINS_ENABLED, fallback=True)
+        # the output pin turns off this many seconds before the end of each sound
+        self.output_stop_seconds = settings.getfloat(CONFIG_OUTPUT_STOP_SECONDS, fallback=10)
         # set from gpiozero's thread when the GPIO button is pressed
         self.gpio_pressed = threading.Event()
         if self.pins_enabled:
@@ -33,13 +34,6 @@ class BigRedButton:
             # button wired between the pin and ground; gpiozero turns on the internal pull-up
             self.button = Button(settings.getint(CONFIG_BUTTON_PIN), bounce_time=0.05)
             self.button.when_pressed = self.gpio_pressed.set
-            # light in the button: on while waiting for a press, off while a sound plays,
-            # with one off-blink at startup to show the app is ready
-            self.light = LED(settings.getint(CONFIG_LIGHT_PIN, fallback=4), initial_value=True)
-            time.sleep(0.5)
-            self.light.off()
-            time.sleep(0.5)
-            self.light.on()
         self.quit_requested = False
 
     def debug(self, value):
@@ -67,14 +61,21 @@ class BigRedButton:
         return False
 
     def play_sound(self, path):
-        """Play one mp3 to the end with the output pin HIGH. Key presses meanwhile are ignored."""
+        """Play one mp3 to the end. Key presses meanwhile are ignored.
+
+        The output pin is HIGH until output_stop_seconds before the end, then LOW.
+        """
         self.debug(path)
+        length = pygame.mixer.Sound(path).get_length()  # seconds
         pygame.mixer.music.load(path)
         pygame.mixer.music.play()
-        if self.pins_enabled:
-            self.output_pin.on()
-            self.light.off()
         while pygame.mixer.music.get_busy() and not self.quit_requested:
+            remaining = length - pygame.mixer.music.get_pos() / 1000
+            if self.pins_enabled:
+                if remaining > self.output_stop_seconds:
+                    self.output_pin.on()
+                else:
+                    self.output_pin.off()
             self.read_events()
             pygame.time.wait(16)
             # self.debug("in loop")
@@ -82,7 +83,6 @@ class BigRedButton:
         self.debug("done")
         if self.pins_enabled:
             self.output_pin.off()
-            self.light.on()
 
     def step(self):
         if self.wait_for_button():
