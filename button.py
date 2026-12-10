@@ -64,7 +64,7 @@ class BigRedButton:
     def run(self):
         pygame.init()
         # a window is still needed: pygame only receives key presses through one
-        win = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        win = pygame.display.set_mode(800, 600)
         win.fill((0, 0, 0))
         pygame.display.update()
         try:
