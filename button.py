@@ -9,6 +9,7 @@ CONFIG_FILE = "config.ini"
 CONFIG_SOUND_PATH = "sound_folder"
 CONFIG_DEBUG = "debug"
 CONFIG_OUTPUT_PIN = "output_pin"
+CONFIG_PINS_ENABLED = "pins_enabled"
 
 
 class BigRedButton:
@@ -20,7 +21,9 @@ class BigRedButton:
         settings = config[configparser.UNNAMED_SECTION]
         self.debug_enabled = settings.getboolean(CONFIG_DEBUG, fallback=False)
         self.sounds = VideoQueue(settings[CONFIG_SOUND_PATH], pattern="*.mp3")
-        self.output_pin = OutputDevice(settings.getint(CONFIG_OUTPUT_PIN, fallback=17), initial_value=False)
+        self.pins_enabled = settings[CONFIG_PINS_ENABLED]
+        if self.pins_enabled:
+            self.output_pin = OutputDevice(settings.getint(CONFIG_OUTPUT_PIN, fallback=17), initial_value=False)
         self.quit_requested = False
 
     def debug(self, value):
@@ -50,12 +53,14 @@ class BigRedButton:
         self.debug(path)
         pygame.mixer.music.load(path)
         pygame.mixer.music.play()
-        self.output_pin.on()
+        if self.pins_enabled:
+            self.output_pin.on()
         while pygame.mixer.music.get_busy() and not self.quit_requested:
             self.read_events()
             pygame.time.wait(16)
         pygame.mixer.music.stop()
-        self.output_pin.off()
+        if self.pins_enabled:
+            self.output_pin.off()
 
     def step(self):
         if self.wait_for_button():
@@ -71,7 +76,8 @@ class BigRedButton:
             while not self.quit_requested:
                 self.step()
         finally:
-            self.output_pin.off()
+            if self.pins_enabled:
+                self.output_pin.off()
             pygame.quit()
 
 
