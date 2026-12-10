@@ -1,7 +1,7 @@
 import configparser
 
 import pygame
-# from gpiozero import OutputDevice
+from gpiozero import OutputDevice
 
 from video_queue import VideoQueue
 
