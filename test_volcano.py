@@ -61,7 +61,7 @@ class FakeMqttClient:
         self.published.append((topic, payload, retain))
 
     def subscribe(self, topic):
-        pass
+        self.subscribed = topic
 
 
 class FakeSerial:
@@ -152,6 +152,19 @@ def write_config(root, **overrides):
         for key, value in settings.items():
             f.write(f"{key} = {value}\n")
     return path
+
+
+class FakeReasonCode:
+    def __init__(self, name, is_failure):
+        self.name = name
+        self.is_failure = is_failure
+
+    def __str__(self):
+        return self.name
+
+
+SUCCESS = FakeReasonCode("Success", False)
+NOT_AUTHORIZED = FakeReasonCode("Not authorized", True)
 
 
 class FakeMessage:
@@ -331,14 +344,66 @@ class EnableTopicTests(VolcanoTestCase):
         self.assertEqual(self.events, [("1", "idle", 0), ("0", "idle", 10)])
 
     def test_connect_sends_current_state(self):
-        self.app.on_connect(self.client, None, None, 0, None)
+        self.app.on_connect(self.client, None, None, SUCCESS, None)
         self.assertEqual(self.client.published[0], ("enable", "0", True))
         self.app.enabled = True
-        self.app.on_connect(self.client, None, None, 0, None)
+        self.app.on_connect(self.client, None, None, SUCCESS, None)
         self.assertEqual(self.client.published[-1], ("enable", "1", True))
 
     def test_enable_seconds_comes_from_config(self):
         self.assertEqual(self.app.enable_seconds, 3)
+
+
+class MqttConnectionReportTests(VolcanoTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = FakeMqttClient()
+        self.app.mqtt_client = self.client
+        self.logged = []
+        self.app.log = self.logged.append
+
+    def test_refused_login_is_reported_and_nothing_is_sent(self):
+        self.app.on_connect(self.client, None, None, NOT_AUTHORIZED, None)
+        self.assertEqual(len(self.logged), 1)
+        self.assertIn("refused the connection: Not authorized", self.logged[0])
+        self.assertIn("localhost:1883", self.logged[0])
+        self.assertEqual(self.client.published, [])
+        self.assertFalse(hasattr(self.client, "subscribed"))
+
+    def test_successful_connect_is_reported_and_subscribes(self):
+        self.app.on_connect(self.client, None, None, SUCCESS, None)
+        self.assertEqual(self.logged, ["MQTT: connected to localhost:1883"])
+        self.assertEqual(self.client.subscribed, "test")
+
+    def test_unreachable_broker_is_reported(self):
+        self.app.on_connect_fail(self.client, None)
+        self.assertIn("could not reach localhost:1883", self.logged[0])
+
+    def test_refused_subscription_is_reported(self):
+        self.app.on_subscribe(self.client, None, 1, [NOT_AUTHORIZED], None)
+        self.assertIn("subscribing to 'test' was refused: Not authorized", self.logged[0])
+
+    def test_successful_subscription_is_quiet(self):
+        self.app.on_subscribe(self.client, None, 1, [SUCCESS], None)
+        self.assertEqual(self.logged, [])
+
+    def test_lost_connection_is_reported_once(self):
+        self.app.on_connect(self.client, None, None, SUCCESS, None)
+        self.logged.clear()
+        self.app.on_disconnect(self.client, None, None, FakeReasonCode("Unspecified error", True), None)
+        self.app.on_disconnect(self.client, None, None, FakeReasonCode("Unspecified error", True), None)
+        self.assertEqual(len(self.logged), 1)
+        self.assertIn("disconnected from localhost:1883", self.logged[0])
+
+    def test_password_is_never_logged(self):
+        app = button.Volcano(write_config(self.root, mqtt_username="user", mqtt_password="s3cret-pw"))
+        logged = []
+        app.log = logged.append
+        app.mqtt_client = self.client
+        app.on_connect(self.client, None, None, NOT_AUTHORIZED, None)
+        app.on_connect_fail(self.client, None)
+        self.assertTrue(logged)
+        self.assertFalse(any("s3cret-pw" in line for line in logged))
 
 
 class FogTests(VolcanoTestCase):

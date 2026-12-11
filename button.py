@@ -53,6 +53,7 @@ class Volcano:
         self.incoming = queue.Queue()
         self.quit_requested = False
         self.mqtt_client = None
+        self.mqtt_connected = False
         self.enable_seconds = self.settings.getfloat(CONFIG_ENABLE_SECONDS, fallback=60)
         self.enabled = False  # last value sent to the enable topic
         self.fog_duration_ms = self.settings.getint(CONFIG_FOG_DURATION_MS, fallback=3000)
@@ -60,7 +61,11 @@ class Volcano:
 
     def debug(self, value):
         if self.debug_enabled:
-            print(value)
+            print(value, flush=True)
+
+    def log(self, value):
+        """Always printed, debug or not: for problems someone needs to see."""
+        print(value, flush=True)
 
     # --- fog machine -------------------------------------------------------
 
@@ -91,6 +96,9 @@ class Volcano:
         if self.settings.getboolean(CONFIG_MQTT_TLS, fallback=False):
             client.tls_set()
         client.on_connect = self.on_connect
+        client.on_connect_fail = self.on_connect_fail
+        client.on_disconnect = self.on_disconnect
+        client.on_subscribe = self.on_subscribe
         client.on_message = self.on_message
         self.mqtt_client = client
         # connect_async + loop_start: connects in the background and reconnects
@@ -103,12 +111,36 @@ class Volcano:
             self.mqtt_client.loop_stop()
             self.mqtt_client.disconnect()
 
+    def mqtt_address(self):
+        return f"{self.settings[CONFIG_MQTT_HOST]}:{self.settings.getint(CONFIG_MQTT_PORT, fallback=1883)}"
+
     def on_connect(self, client, userdata, flags, reason_code, properties):
-        self.debug(f"mqtt connected: {reason_code}")
+        if reason_code.is_failure:
+            # e.g. "Not authorized" or "Bad user name or password"; paho keeps retrying
+            self.log(f"MQTT: {self.mqtt_address()} refused the connection: {reason_code}. "
+                     f"Check mqtt_username and mqtt_password in config.ini. Retrying.")
+            return
+        self.mqtt_connected = True
+        self.log(f"MQTT: connected to {self.mqtt_address()}")
         # (re)send the current enable state: "0" at startup, "1" if we reconnect near the end of an idle video
         self.publish_enable(self.enabled)
         # subscribing here means we resubscribe after every reconnect
         client.subscribe(self.settings[CONFIG_MQTT_TOPIC])
+
+    def on_connect_fail(self, client, userdata):
+        self.log(f"MQTT: could not reach {self.mqtt_address()}. Check mqtt_host and mqtt_port. Retrying.")
+
+    def on_subscribe(self, client, userdata, mid, reason_code_list, properties):
+        # the broker can accept the login but still refuse the topic (e.g. no permission)
+        for reason_code in reason_code_list:
+            if reason_code.is_failure:
+                self.log(f"MQTT: subscribing to {self.settings[CONFIG_MQTT_TOPIC]!r} was refused: {reason_code}")
+
+    def on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
+        # only report losing a working connection; failed attempts are reported above
+        if self.mqtt_connected:
+            self.mqtt_connected = False
+            self.log(f"MQTT: disconnected from {self.mqtt_address()}: {reason_code}")
 
     def publish_enable(self, enabled):
         """Publish "1" (enabled) or "0" to the enable topic.
