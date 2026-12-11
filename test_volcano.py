@@ -6,6 +6,8 @@ pygame, pyvidplayer2, paho-mqtt and pyserial are replaced with stand-ins, so the
 tests need no display, broker, fog machine or installed packages. They build
 their own temporary video folders and config file instead of using videos/.
 """
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -65,25 +67,43 @@ class FakeMqttClient:
 
 
 class FakeSerial:
-    """Records relay commands. Set fail=True to make every write raise."""
+    """Records relay commands and connections ("open"/"close" appear in `log` alongside writes).
+
+    Set fail=True to make every write raise, or fail_writes=n to make only the next n writes raise.
+    """
 
     writes = []
+    log = []
     fail = False
+    fail_writes = 0
+
+    @classmethod
+    def reset(cls):
+        cls.writes = []
+        cls.log = []
+        cls.fail = False
+        cls.fail_writes = 0
 
     def __init__(self, port, baud):
         self.is_open = True
-
-    def open(self):
-        self.is_open = True
+        FakeSerial.log.append("open")
 
     def close(self):
         self.is_open = False
+        FakeSerial.log.append("close")
+
+    def flush(self):
+        pass
 
     def write(self, data):
-        if FakeSerial.fail:
+        if FakeSerial.fail or FakeSerial.fail_writes > 0:
+            FakeSerial.fail_writes = max(0, FakeSerial.fail_writes - 1)
             FakeSerial.writes.append("FAILED")
-            raise OSError("device unplugged")
-        FakeSerial.writes.append("ON" if data == b"\xa0\x01\x01\xa2" else "OFF")
+            FakeSerial.log.append("FAILED")
+            raise OSError(22, "Invalid argument")
+        command = "ON" if data == b"\xa0\x01\x01\xa2" else "OFF"
+        FakeSerial.writes.append(command)
+        FakeSerial.log.append(command)
         return 4
 
 
@@ -217,8 +237,7 @@ class VolcanoTestCase(unittest.TestCase):
         make_video_folders(self.root)
         FakeVideo.script = {}
         FakeVideo.log = []
-        FakeSerial.writes = []
-        FakeSerial.fail = False
+        FakeSerial.reset()
         self.original_find = button.find_ch340_device
         button.find_ch340_device = lambda: "/dev/fake"
         self.app = button.Volcano(write_config(self.root))
@@ -425,7 +444,7 @@ class FogTests(VolcanoTestCase):
     def test_recycled_video_runs_fog(self):
         self.step({("idle", 3): [5]})
         self.wait_for_fog()
-        FakeSerial.writes = []
+        FakeSerial.reset()
         self.step({("idle", 3): [5]})
         self.wait_for_fog()
         self.assertEqual(FakeSerial.writes, ["ON", "OFF"])
@@ -467,8 +486,58 @@ class FogTests(VolcanoTestCase):
 
 class FogMachineTests(unittest.TestCase):
     def setUp(self):
-        FakeSerial.writes = []
-        FakeSerial.fail = False
+        FakeSerial.reset()
+
+    def test_port_is_not_opened_until_used(self):
+        fog_machine.FogMachine("/dev/fake")
+        self.assertEqual(FakeSerial.log, [])
+
+    def test_smoke_run_uses_one_connection(self):
+        fog_machine.FogMachine("/dev/fake").produceSmoke(10)
+        self.assertEqual(FakeSerial.log, ["open", "ON", "OFF", "close"])
+
+    def test_every_smoke_run_gets_a_fresh_connection(self):
+        fog = fog_machine.FogMachine("/dev/fake")
+        for _ in range(10):
+            fog.produceSmoke(1)
+        self.assertEqual(FakeSerial.log, ["open", "ON", "OFF", "close"] * 10)
+
+    def test_failed_write_reconnects_and_retries(self):
+        FakeSerial.fail_writes = 1
+        fog_machine.FogMachine("/dev/fake").produceSmoke(10)
+        self.assertEqual(FakeSerial.log, ["open", "FAILED", "close", "open", "ON", "OFF", "close"])
+
+    def test_off_is_still_sent_when_on_fails(self):
+        FakeSerial.fail_writes = 5
+        fog_machine.FogMachine("/dev/fake", attempts=5).produceSmoke(10)
+        self.assertEqual(FakeSerial.writes, ["FAILED"] * 5 + ["OFF"])
+        self.assertEqual(FakeSerial.log[-1], "close")
+
+    def test_smoke_reports_success(self):
+        self.assertTrue(fog_machine.FogMachine("/dev/fake").produceSmoke(1))
+
+    def test_failure_is_reported_in_three_lines_not_one_per_attempt(self):
+        FakeSerial.fail = True
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = fog_machine.FogMachine("/dev/fake", attempts=5).produceSmoke(1)
+        self.assertFalse(result)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 3)  # "on" failed, "off" failed, not responding
+        self.assertIn('"on" failed after 5 attempts', lines[0])
+        self.assertIn('"off" failed after 5 attempts', lines[1])
+        self.assertIn("Unplug and replug its USB cable", lines[2])
+
+    def test_failed_on_skips_the_wait(self):
+        FakeSerial.fail_writes = 5
+        started = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            fog_machine.FogMachine("/dev/fake", attempts=5).produceSmoke(2000)
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_single_command_opens_and_closes(self):
+        fog_machine.FogMachine("/dev/fake").closeRelay(False)
+        self.assertEqual(FakeSerial.log, ["open", "OFF", "close"])
 
     def test_command_sent_once_when_it_succeeds(self):
         fog_machine.FogMachine("/dev/fake").closeRelay(True)
