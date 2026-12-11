@@ -1,4 +1,5 @@
 import configparser
+import os
 import queue
 
 import paho.mqtt.client as mqtt
@@ -9,6 +10,8 @@ from fog_machine import FogMachine, find_ch340_device
 from video_queue import VideoQueue
 
 CONFIG_FILE = "config.ini"
+# broker login lives here so it stays out of git; read from the same folder as config.ini
+SECRETS_FILE = "secrets.ini"
 CONFIG_IDLE_VIDEO_PATH = "idle_video_folder"
 CONFIG_GOOD_VIDEO_PATH = "good_video_folder"
 CONFIG_RECYCLED_VIDEO_PATH = "recycled_video_folder"
@@ -41,7 +44,7 @@ class Volcano:
 
     def __init__(self, config_file=CONFIG_FILE):
         config = configparser.ConfigParser(allow_unnamed_section=True)
-        config.read(config_file)
+        config.read([config_file, os.path.join(os.path.dirname(config_file), SECRETS_FILE)])
         self.settings = config[configparser.UNNAMED_SECTION]
         self.debug_enabled = self.settings.getboolean(CONFIG_DEBUG, fallback=False)
         self.idle_videos = VideoQueue(self.settings[CONFIG_IDLE_VIDEO_PATH])

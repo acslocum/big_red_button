@@ -395,6 +395,16 @@ class MqttConnectionReportTests(VolcanoTestCase):
         self.assertEqual(len(self.logged), 1)
         self.assertIn("disconnected from localhost:1883", self.logged[0])
 
+    def test_login_is_read_from_secrets_ini(self):
+        with open(os.path.join(self.root, "secrets.ini"), "w") as f:
+            f.write("mqtt_username = from-secrets\nmqtt_password = pw\n")
+        app = button.Volcano(write_config(self.root))
+        self.assertEqual(app.settings["mqtt_username"], "from-secrets")
+        self.assertEqual(app.settings["mqtt_password"], "pw")
+
+    def test_works_without_secrets_ini(self):
+        self.assertEqual(self.app.settings.get("mqtt_username", fallback=""), "")
+
     def test_password_is_never_logged(self):
         app = button.Volcano(write_config(self.root, mqtt_username="user", mqtt_password="s3cret-pw"))
         logged = []
