@@ -17,7 +17,7 @@ import unittest
 # --- stand-ins for external libraries (installed before importing our modules) ---
 
 class FakeVideo:
-    """Plays for FRAMES frames. `script` maps (folder, frame) -> numbers to send over MQTT then."""
+    """Plays for FRAMES frames, one second each. `script` maps (folder, frame) -> numbers to send over MQTT then."""
 
     FRAMES = 10
     script = {}
@@ -30,6 +30,10 @@ class FakeVideo:
         self.active = True
         self.stopped = False
         self.current_size = (1, 1)
+        self.duration = float(FakeVideo.FRAMES)
+
+    def get_pos(self):
+        return float(self.frame)
 
     def draw(self, *args, **kwargs):
         for number in FakeVideo.script.get((self.kind, self.frame), []):
@@ -45,6 +49,19 @@ class FakeVideo:
 
     def close(self):
         FakeVideo.log.append((self.kind, "cut" if self.stopped else "full"))
+
+
+class FakeMqttClient:
+    """Records (topic, payload, retain) for every publish."""
+
+    def __init__(self):
+        self.published = []
+
+    def publish(self, topic, payload, qos=0, retain=False):
+        self.published.append((topic, payload, retain))
+
+    def subscribe(self, topic):
+        pass
 
 
 class FakeSerial:
@@ -122,6 +139,8 @@ def write_config(root, **overrides):
         "bad_video_folder": os.path.join(root, "bad"),
         "mqtt_host": "localhost",
         "mqtt_topic": "test",
+        "mqtt_enable_topic": "enable",
+        "enable_seconds": "3",
         "fog_port": "",
         "fog_duration_ms": "100",
         "fog_attempts": "5",
@@ -193,6 +212,8 @@ class VolcanoTestCase(unittest.TestCase):
         FakeVideo.app = self.app
 
     def tearDown(self):
+        # let background smoke finish so its relay writes don't land in a later test
+        self.wait_for_fog()
         button.find_ch340_device = self.original_find
         self.tmp.cleanup()
 
@@ -253,6 +274,71 @@ class PlaybackTests(VolcanoTestCase):
         self.app.incoming.put(5)
         self.assertEqual(self.step(), [("idle", "full"), ("bad", "full")])
         self.assertEqual(self.app.seen_numbers, set())
+
+
+class EnableTopicTests(VolcanoTestCase):
+    """Idle videos are 10 one-second frames; enable_seconds is 3 in the test config."""
+
+    def setUp(self):
+        super().setUp()
+        self.client = FakeMqttClient()
+        self.app.mqtt_client = self.client
+        self.events = []
+        original = self.client.publish
+
+        def publish(topic, payload, qos=0, retain=False):
+            frame = self.current_video.frame if self.current_video else None
+            kind = self.current_video.kind if self.current_video else None
+            self.events.append((payload, kind, frame))
+            original(topic, payload, qos, retain)
+
+        self.client.publish = publish
+        self.current_video = None
+        original_init = FakeVideo.__init__
+
+        def tracking_init(video, path):
+            original_init(video, path)
+            self.current_video = video
+
+        FakeVideo.__init__ = tracking_init
+        self.addCleanup(setattr, FakeVideo, "__init__", original_init)
+
+    def test_enable_sent_in_last_seconds_and_disable_at_end_of_idle(self):
+        self.step()
+        # "1" with 3 seconds left (frame 7 of 10), "0" once the idle video closed
+        self.assertEqual(self.events, [("1", "idle", 7), ("0", "idle", 10)])
+
+    def test_published_to_enable_topic_and_retained(self):
+        self.step()
+        self.assertEqual(self.client.published, [("enable", "1", True), ("enable", "0", True)])
+
+    def test_disable_sent_when_a_number_cuts_the_idle_short(self):
+        self.step({("idle", 8): [5]})
+        self.assertEqual([payload for payload, _, _ in self.events], ["1", "0"])
+        self.assertEqual(self.events[1][1], "idle")
+
+    def test_nothing_sent_if_number_arrives_before_the_last_seconds(self):
+        self.step({("idle", 2): [5]})
+        self.assertEqual(self.events, [])
+
+    def test_follow_up_videos_do_not_send_enable(self):
+        self.step()
+        self.assertEqual([kind for _, kind, _ in self.events], ["idle", "idle"])
+
+    def test_short_idle_video_enables_immediately(self):
+        self.app.enable_seconds = 60
+        self.step()
+        self.assertEqual(self.events, [("1", "idle", 0), ("0", "idle", 10)])
+
+    def test_connect_sends_current_state(self):
+        self.app.on_connect(self.client, None, None, 0, None)
+        self.assertEqual(self.client.published[0], ("enable", "0", True))
+        self.app.enabled = True
+        self.app.on_connect(self.client, None, None, 0, None)
+        self.assertEqual(self.client.published[-1], ("enable", "1", True))
+
+    def test_enable_seconds_comes_from_config(self):
+        self.assertEqual(self.app.enable_seconds, 3)
 
 
 class FogTests(VolcanoTestCase):

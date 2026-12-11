@@ -16,6 +16,8 @@ CONFIG_BAD_VIDEO_PATH = "bad_video_folder"
 CONFIG_MQTT_HOST = "mqtt_host"
 CONFIG_MQTT_PORT = "mqtt_port"
 CONFIG_MQTT_TOPIC = "mqtt_topic"
+CONFIG_MQTT_ENABLE_TOPIC = "mqtt_enable_topic"
+CONFIG_ENABLE_SECONDS = "enable_seconds"
 CONFIG_MQTT_USERNAME = "mqtt_username"
 CONFIG_MQTT_PASSWORD = "mqtt_password"
 CONFIG_MQTT_TLS = "mqtt_tls"
@@ -32,6 +34,9 @@ class Volcano:
     seen before plays a "good" video and a repeat plays a "recycled" one. If no
     number arrives by the end of the idle video, a "bad" video plays.
     Bad and recycled videos also run the fog machine.
+
+    During the last enable_seconds of each idle video, "1" is published to the
+    enable topic; "0" is published when the idle video ends.
     """
 
     def __init__(self, config_file=CONFIG_FILE):
@@ -48,6 +53,8 @@ class Volcano:
         self.incoming = queue.Queue()
         self.quit_requested = False
         self.mqtt_client = None
+        self.enable_seconds = self.settings.getfloat(CONFIG_ENABLE_SECONDS, fallback=60)
+        self.enabled = False  # last value sent to the enable topic
         self.fog_duration_ms = self.settings.getint(CONFIG_FOG_DURATION_MS, fallback=3000)
         self.fog_machine = self.init_fog_machine()
 
@@ -85,11 +92,11 @@ class Volcano:
             client.tls_set()
         client.on_connect = self.on_connect
         client.on_message = self.on_message
+        self.mqtt_client = client
         # connect_async + loop_start: connects in the background and reconnects
         # automatically, so a missing network doesn't stop the idle videos
         client.connect_async(self.settings[CONFIG_MQTT_HOST], self.settings.getint(CONFIG_MQTT_PORT, fallback=1883))
         client.loop_start()
-        self.mqtt_client = client
 
     def stop_mqtt(self):
         if self.mqtt_client is not None:
@@ -98,8 +105,22 @@ class Volcano:
 
     def on_connect(self, client, userdata, flags, reason_code, properties):
         self.debug(f"mqtt connected: {reason_code}")
+        # (re)send the current enable state: "0" at startup, "1" if we reconnect near the end of an idle video
+        self.publish_enable(self.enabled)
         # subscribing here means we resubscribe after every reconnect
         client.subscribe(self.settings[CONFIG_MQTT_TOPIC])
+
+    def publish_enable(self, enabled):
+        """Publish "1" (enabled) or "0" to the enable topic.
+
+        Retained, so a client that connects later still gets the current value.
+        """
+        self.enabled = enabled
+        if self.mqtt_client is None:
+            return
+        value = "1" if enabled else "0"
+        self.debug(f"enable: {value}")
+        self.mqtt_client.publish(self.settings[CONFIG_MQTT_ENABLE_TOPIC], value, qos=1, retain=True)
 
     def on_message(self, client, userdata, message):
         payload = message.payload.decode("utf-8", errors="replace").strip()
@@ -112,15 +133,19 @@ class Volcano:
 
     # --- playback ---------------------------------------------------------
 
-    def play_video(self, path, interruptible=False):
+    def play_video(self, path, interruptible=False, enable_near_end=False):
         """Play one video to the end, or until the window is closed.
 
         If interruptible, an incoming MQTT number also stops it.
+        If enable_near_end, publish "1" to the enable topic once enable_seconds
+        or less remain, and "0" when the video ends (however it ends).
         """
         self.debug(path)
         vid = Video(path)
         win = pygame.display.set_mode(vid.current_size, pygame.FULLSCREEN | pygame.SCALED)
         while vid.active:
+            if enable_near_end and not self.enabled and vid.duration - vid.get_pos() <= self.enable_seconds:
+                self.publish_enable(True)
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     vid.stop()
@@ -131,6 +156,8 @@ class Volcano:
                 pygame.display.update()
             pygame.time.wait(16)  # around 60 fps
         vid.close()
+        if enable_near_end and self.enabled:
+            self.publish_enable(False)
 
     def discard_incoming(self):
         while True:
@@ -161,7 +188,7 @@ class Volcano:
     def step(self):
         # only numbers that arrive during this idle video count
         self.discard_incoming()
-        self.play_video(self.idle_videos.next(), interruptible=True)
+        self.play_video(self.idle_videos.next(), interruptible=True, enable_near_end=True)
         if self.quit_requested:
             return
         videos = self.next_queue()
