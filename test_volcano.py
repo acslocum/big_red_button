@@ -110,6 +110,8 @@ class FakeSerial:
 def install_stand_ins():
     pygame = types.ModuleType("pygame")
     pygame.QUIT = 256
+    pygame.KEYDOWN = 768
+    pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_TAB = 13, 1073741912, 9
     pygame.FULLSCREEN = pygame.SCALED = 0
     pygame.display = types.SimpleNamespace(set_mode=lambda *a: None, update=lambda: None)
     pygame.event = types.SimpleNamespace(get=lambda: [])
@@ -320,6 +322,69 @@ class SeenNumbersFileTests(VolcanoTestCase):
         self.assertEqual(self.step({("idle", 3): [5]}), [("idle", "cut"), ("good", "full")])
         self.assertIn(5, self.app.seen_numbers)
         self.assertIn("could not save seen number 5", logged[0])
+
+
+class ScannerTests(VolcanoTestCase):
+    """The USB QR scanner methods; they aren't wired into the event loop yet."""
+
+    def type_keys(self, text, end="\r"):
+        keys = {"\r": 13, "\t": 9, "enter": 1073741912}
+        for char in text:
+            self.app.on_scanner_key(types.SimpleNamespace(key=ord(char), unicode=char))
+        if end:
+            self.app.on_scanner_key(types.SimpleNamespace(key=keys[end], unicode=end if end != "enter" else "\r"))
+
+    def received(self):
+        numbers = []
+        while not self.app.incoming.empty():
+            numbers.append(self.app.incoming.get_nowait())
+        return numbers
+
+    def test_typed_digits_then_enter_queue_a_number(self):
+        self.type_keys("12345")
+        self.assertEqual(self.received(), [12345])
+
+    def test_keypad_enter_and_tab_also_end_a_scan(self):
+        self.type_keys("7", end="enter")
+        self.type_keys("8", end="\t")
+        self.assertEqual(self.received(), [7, 8])
+
+    def test_nothing_queued_until_enter(self):
+        self.type_keys("42", end=None)
+        self.assertEqual(self.received(), [])
+
+    def test_non_numeric_scan_is_ignored(self):
+        self.type_keys("https://example.com")
+        self.type_keys("9")
+        self.assertEqual(self.received(), [9])
+
+    def test_empty_enter_is_ignored(self):
+        self.type_keys("")
+        self.assertEqual(self.received(), [])
+
+    def test_slow_stray_key_is_dropped_before_a_scan(self):
+        self.app.scanner_max_gap_seconds = 0.05
+        self.type_keys("x", end=None)
+        time.sleep(0.1)
+        self.type_keys("55")
+        self.assertEqual(self.received(), [55])
+
+    def test_scanned_number_goes_through_the_normal_flow(self):
+        # scan partway through the idle video, as a visitor would
+        FakeVideo.script = {}
+        original_draw = FakeVideo.draw
+
+        def draw_and_scan(video, *args, **kwargs):
+            if video.kind == "idle" and video.frame == 3:
+                self.type_keys("5")
+            return original_draw(video, *args, **kwargs)
+
+        FakeVideo.draw = draw_and_scan
+        self.addCleanup(setattr, FakeVideo, "draw", original_draw)
+        FakeVideo.log = []
+        self.app.step()
+        self.assertEqual(FakeVideo.log, [("idle", "cut"), ("good", "full")])
+        self.assertEqual(self.app.seen_numbers, {5})
 
 
 class MqttMessageTests(VolcanoTestCase):

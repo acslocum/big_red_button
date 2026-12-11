@@ -1,6 +1,7 @@
 import configparser
 import os
 import queue
+import time
 
 import paho.mqtt.client as mqtt
 import pygame
@@ -28,6 +29,7 @@ CONFIG_FOG_PORT = "fog_port"
 CONFIG_FOG_DURATION_MS = "fog_duration_ms"
 CONFIG_FOG_ATTEMPTS = "fog_attempts"
 CONFIG_SEEN_NUMBERS_FILE = "seen_numbers_file"
+CONFIG_SCANNER_MAX_GAP_SECONDS = "scanner_max_gap_seconds"
 CONFIG_DEBUG = "debug"
 
 
@@ -57,6 +59,11 @@ class Volcano:
         self.seen_numbers = self.load_seen_numbers()
         # integers received from MQTT, filled by the MQTT network thread
         self.incoming = queue.Queue()
+        # USB QR scanner input (see "USB QR scanner" below; not wired in yet)
+        self.scanner_buffer = ""
+        self.scanner_last_key_time = 0.0
+        # a scanner types a whole code in a burst; a longer pause than this starts a new code
+        self.scanner_max_gap_seconds = self.settings.getfloat(CONFIG_SCANNER_MAX_GAP_SECONDS, fallback=0.5)
         self.quit_requested = False
         self.mqtt_client = None
         self.mqtt_connected = False
@@ -199,6 +206,54 @@ class Volcano:
             self.debug(f"ignoring non-integer mqtt message: {payload!r}")
             return
         self.incoming.put(number)
+
+    # --- USB QR scanner (not used yet) ------------------------------------
+    #
+    # A USB QR scanner shows up as a keyboard: scanning a code "types" its digits
+    # and then presses Enter. These methods turn those key presses into numbers on
+    # self.incoming, the same queue MQTT numbers go into, so the rest of the
+    # program works unchanged. The enable "1"/"0" messages still go out over MQTT.
+    #
+    # To switch from MQTT to the scanner, in play_video's event loop add:
+    #     elif event.type == pygame.KEYDOWN:
+    #         self.on_scanner_key(event)
+    # and, if MQTT should no longer deliver numbers, drop the subscribe in on_connect.
+    # pygame only gets key presses while its window has focus, which the
+    # fullscreen video window normally does.
+
+    SCANNER_END_KEYS = ("K_RETURN", "K_KP_ENTER", "K_TAB")
+
+    def on_scanner_key(self, event):
+        """Handle one KEYDOWN from the scanner: collect characters until Enter (or Tab)."""
+        now = time.monotonic()
+        if self.scanner_buffer and now - self.scanner_last_key_time > self.scanner_max_gap_seconds:
+            # too long since the last character: that was a stray key press, not part of this scan
+            self.debug(f"scanner: discarding stale input {self.scanner_buffer!r}")
+            self.scanner_buffer = ""
+        self.scanner_last_key_time = now
+        if event.key in [getattr(pygame, name) for name in self.SCANNER_END_KEYS]:
+            self.scanner_submit()
+        elif event.unicode and event.unicode.isprintable():
+            self.scanner_buffer += event.unicode
+
+    def scanner_submit(self):
+        """Queue the collected scan as a number, the same way an MQTT message is queued."""
+        text = self.scanner_buffer.strip()
+        self.scanner_buffer = ""
+        if not text:
+            return
+        self.queue_number_text(text, source="scanner")
+
+    def queue_number_text(self, text, source):
+        """Put text onto self.incoming if it's an integer; otherwise log and ignore it."""
+        try:
+            number = int(text)
+        except ValueError:
+            self.debug(f"ignoring non-integer {source} input: {text!r}")
+            return False
+        self.debug(f"{source}: {number}")
+        self.incoming.put(number)
+        return True
 
     # --- playback ---------------------------------------------------------
 
