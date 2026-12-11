@@ -164,6 +164,7 @@ def write_config(root, **overrides):
         "fog_port": "",
         "fog_duration_ms": "100",
         "fog_attempts": "5",
+        "seen_numbers_file": os.path.join(root, "seen_numbers.txt"),
         "debug": "False",
     }
     settings.update(overrides)
@@ -260,6 +261,65 @@ class VolcanoTestCase(unittest.TestCase):
         thread = self.app.fog_machine.smoke_thread
         if thread is not None:
             thread.join(timeout=5)
+
+
+class SeenNumbersFileTests(VolcanoTestCase):
+    def seen_file(self):
+        return os.path.join(self.root, "seen_numbers.txt")
+
+    def restart(self):
+        self.app = button.Volcano(write_config(self.root))
+        FakeVideo.app = self.app
+
+    def test_starts_empty_without_a_file(self):
+        self.assertFalse(os.path.exists(self.seen_file()))
+        self.assertEqual(self.app.seen_numbers, set())
+
+    def test_new_numbers_are_appended_to_the_file(self):
+        self.step({("idle", 3): [5]})
+        self.step({("idle", 3): [8]})
+        with open(self.seen_file()) as f:
+            self.assertEqual(f.read(), "5\n8\n")
+
+    def test_repeats_are_not_written_again(self):
+        self.step({("idle", 3): [5]})
+        self.step({("idle", 3): [5]})
+        with open(self.seen_file()) as f:
+            self.assertEqual(f.read(), "5\n")
+
+    def test_numbers_survive_a_restart(self):
+        self.step({("idle", 3): [5]})
+        self.restart()
+        self.assertEqual(self.app.seen_numbers, {5})
+        self.assertEqual(self.step({("idle", 3): [5]}), [("idle", "cut"), ("recycled", "full")])
+
+    def test_deleting_the_file_resets(self):
+        self.step({("idle", 3): [5]})
+        os.remove(self.seen_file())
+        self.restart()
+        self.assertEqual(self.step({("idle", 3): [5]}), [("idle", "cut"), ("good", "full")])
+
+    def test_blank_and_bad_lines_are_skipped(self):
+        with open(self.seen_file(), "w") as f:
+            f.write("5\n\n  7 \nabc\n")
+        logged = []
+        original_log = button.Volcano.log
+        button.Volcano.log = lambda app, value: logged.append(value)
+        try:
+            self.restart()
+        finally:
+            button.Volcano.log = original_log
+        self.assertEqual(self.app.seen_numbers, {5, 7})
+        self.assertEqual(len(logged), 1)
+        self.assertIn("'abc'", logged[0])
+
+    def test_unwritable_file_is_reported_but_number_still_counts(self):
+        self.app.seen_numbers_file = os.path.join(self.root, "missing-folder", "seen.txt")
+        logged = []
+        self.app.log = logged.append
+        self.assertEqual(self.step({("idle", 3): [5]}), [("idle", "cut"), ("good", "full")])
+        self.assertIn(5, self.app.seen_numbers)
+        self.assertIn("could not save seen number 5", logged[0])
 
 
 class MqttMessageTests(VolcanoTestCase):

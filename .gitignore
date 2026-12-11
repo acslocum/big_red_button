@@ -1,6 +1,7 @@
 videos/
 sounds/
 secrets.ini
+seen_numbers.txt
 .DS_Store
 
 # Byte-compiled / optimized / DLL files

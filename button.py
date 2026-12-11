@@ -27,6 +27,7 @@ CONFIG_MQTT_TLS = "mqtt_tls"
 CONFIG_FOG_PORT = "fog_port"
 CONFIG_FOG_DURATION_MS = "fog_duration_ms"
 CONFIG_FOG_ATTEMPTS = "fog_attempts"
+CONFIG_SEEN_NUMBERS_FILE = "seen_numbers_file"
 CONFIG_DEBUG = "debug"
 
 
@@ -51,7 +52,9 @@ class Volcano:
         self.good_videos = VideoQueue(self.settings[CONFIG_GOOD_VIDEO_PATH])
         self.recycled_videos = VideoQueue(self.settings[CONFIG_RECYCLED_VIDEO_PATH])
         self.bad_videos = VideoQueue(self.settings[CONFIG_BAD_VIDEO_PATH])
-        self.seen_numbers = set()
+        # numbers already scanned, kept across restarts; delete the file to start over
+        self.seen_numbers_file = self.settings.get(CONFIG_SEEN_NUMBERS_FILE, fallback="seen_numbers.txt")
+        self.seen_numbers = self.load_seen_numbers()
         # integers received from MQTT, filled by the MQTT network thread
         self.incoming = queue.Queue()
         self.quit_requested = False
@@ -69,6 +72,37 @@ class Volcano:
     def log(self, value):
         """Always printed, debug or not: for problems someone needs to see."""
         print(value, flush=True)
+
+    # --- seen numbers -------------------------------------------------------
+
+    def load_seen_numbers(self):
+        """Read the seen numbers file (one integer per line). A missing file means none seen yet."""
+        numbers = set()
+        try:
+            with open(self.seen_numbers_file) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        numbers.add(int(line))
+                    except ValueError:
+                        self.log(f"ignoring {line!r} in {self.seen_numbers_file}: not a number")
+        except FileNotFoundError:
+            pass
+        self.debug(f"loaded {len(numbers)} seen numbers from {self.seen_numbers_file}")
+        return numbers
+
+    def remember_number(self, number):
+        """Add a number to the set and append it to the file right away, so a crash doesn't lose it."""
+        self.seen_numbers.add(number)
+        try:
+            with open(self.seen_numbers_file, "a") as f:
+                f.write(f"{number}\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError as e:
+            self.log(f"could not save seen number {number} to {self.seen_numbers_file}: {e}")
 
     # --- fog machine -------------------------------------------------------
 
@@ -216,7 +250,7 @@ class Volcano:
         if number in self.seen_numbers:
             self.debug(f"{number}: seen before, recycled")
             return self.recycled_videos
-        self.seen_numbers.add(number)
+        self.remember_number(number)
         self.debug(f"{number}: new, good")
         return self.good_videos
 
