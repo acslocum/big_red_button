@@ -88,4 +88,4 @@ if __name__ == "__main__":
     port_name = find_ch340_device()
     if port_name is not None:
         fg = FogMachine(port_name)
-        fg.produceSmoke(3000)
+        fg.produceSmoke(500)
