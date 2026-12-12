@@ -30,6 +30,7 @@ CONFIG_FOG_DURATION_MS = "fog_duration_ms"
 CONFIG_FOG_ATTEMPTS = "fog_attempts"
 CONFIG_SEEN_NUMBERS_FILE = "seen_numbers_file"
 CONFIG_SCANNER_MAX_GAP_SECONDS = "scanner_max_gap_seconds"
+CONFIG_SCANNER_CODE_LENGTH = "scanner_code_length"
 CONFIG_DEBUG = "debug"
 
 
@@ -57,13 +58,17 @@ class Volcano:
         # numbers already scanned, kept across restarts; delete the file to start over
         self.seen_numbers_file = self.settings.get(CONFIG_SEEN_NUMBERS_FILE, fallback="seen_numbers.txt")
         self.seen_numbers = self.load_seen_numbers()
-        # integers received from MQTT, filled by the MQTT network thread
+        # scanned integers, filled from the USB QR scanner's key presses
+        # (or by the MQTT network thread, if on_connect subscribes to mqtt_topic)
         self.incoming = queue.Queue()
-        # USB QR scanner input (see "USB QR scanner" below; not wired in yet)
+        # USB QR scanner input (see "USB QR scanner" below)
         self.scanner_buffer = ""
         self.scanner_last_key_time = 0.0
         # a scanner types a whole code in a burst; a longer pause than this starts a new code
         self.scanner_max_gap_seconds = self.settings.getfloat(CONFIG_SCANNER_MAX_GAP_SECONDS, fallback=0.5)
+        # every code is exactly this many digits, so a scan is complete as soon
+        # as that many have arrived; anything else is rejected
+        self.scanner_code_length = self.settings.getint(CONFIG_SCANNER_CODE_LENGTH, fallback=3)
         self.quit_requested = False
         self.mqtt_client = None
         self.mqtt_connected = False
@@ -168,8 +173,10 @@ class Volcano:
         self.log(f"MQTT: connected to {self.mqtt_address()}")
         # (re)send the current enable state: "0" at startup, "1" if we reconnect near the end of an idle video
         self.publish_enable(self.enabled)
-        # subscribing here means we resubscribe after every reconnect
-        client.subscribe(self.settings[CONFIG_MQTT_TOPIC])
+        # Numbers now come from the USB QR scanner, so we don't subscribe.
+        # To take numbers from MQTT again, uncomment this (subscribing here
+        # means we resubscribe after every reconnect):
+        # client.subscribe(self.settings[CONFIG_MQTT_TOPIC])
 
     def on_connect_fail(self, client, userdata):
         self.log(f"MQTT: could not reach {self.mqtt_address()}. Check mqtt_host and mqtt_port. Retrying.")
@@ -207,17 +214,16 @@ class Volcano:
             return
         self.incoming.put(number)
 
-    # --- USB QR scanner (not used yet) ------------------------------------
+    # --- USB QR scanner ---------------------------------------------------
     #
     # A USB QR scanner shows up as a keyboard: scanning a code "types" its digits
-    # and then presses Enter. These methods turn those key presses into numbers on
-    # self.incoming, the same queue MQTT numbers go into, so the rest of the
-    # program works unchanged. The enable "1"/"0" messages still go out over MQTT.
+    # and then usually presses Enter (a pause also ends a code, for scanners
+    # that send no Enter). play_video's event loop passes every KEYDOWN to
+    # on_scanner_key, which turns those key presses into numbers on
+    # self.incoming, the same queue MQTT numbers used to go into, so the rest
+    # of the program works unchanged. The enable "1"/"0" messages still go out
+    # over MQTT.
     #
-    # To switch from MQTT to the scanner, in play_video's event loop add:
-    #     elif event.type == pygame.KEYDOWN:
-    #         self.on_scanner_key(event)
-    # and, if MQTT should no longer deliver numbers, drop the subscribe in on_connect.
     # pygame only gets key presses while its window has focus, which the
     # fullscreen video window normally does.
 
@@ -225,22 +231,37 @@ class Volcano:
 
     def on_scanner_key(self, event):
         """Handle one KEYDOWN from the scanner: collect characters until Enter (or Tab)."""
-        now = time.monotonic()
-        if self.scanner_buffer and now - self.scanner_last_key_time > self.scanner_max_gap_seconds:
-            # too long since the last character: that was a stray key press, not part of this scan
-            self.debug(f"scanner: discarding stale input {self.scanner_buffer!r}")
-            self.scanner_buffer = ""
-        self.scanner_last_key_time = now
+        # a scan that paused longer than the gap has already been submitted by scanner_poll
+        self.scanner_poll()
+        self.scanner_last_key_time = time.monotonic()
         if event.key in [getattr(pygame, name) for name in self.SCANNER_END_KEYS]:
             self.scanner_submit()
         elif event.unicode and event.unicode.isprintable():
             self.scanner_buffer += event.unicode
+            if len(self.scanner_buffer) >= self.scanner_code_length:
+                # a whole code: no need to wait for Enter or a pause
+                self.scanner_submit()
+        else:
+            # shows what the scanner sends after a code, if it isn't Enter or Tab
+            self.debug(f"scanner: ignoring key {event.key} {event.unicode!r}")
+
+    def scanner_poll(self):
+        """Submit the collected scan once no key has arrived for scanner_max_gap_seconds.
+
+        Some scanners send no Enter after a code, so a pause also ends a scan.
+        Called every frame from play_video.
+        """
+        if self.scanner_buffer and time.monotonic() - self.scanner_last_key_time > self.scanner_max_gap_seconds:
+            self.scanner_submit()
 
     def scanner_submit(self):
-        """Queue the collected scan as a number, the same way an MQTT message is queued."""
+        """Queue the collected scan as a number if it's a valid code; log and drop anything else."""
         text = self.scanner_buffer.strip()
         self.scanner_buffer = ""
         if not text:
+            return
+        if len(text) != self.scanner_code_length or not text.isdigit():
+            self.log(f"scanner: rejected {text!r} (codes are {self.scanner_code_length} digits)")
             return
         self.queue_number_text(text, source="scanner")
 
@@ -260,7 +281,7 @@ class Volcano:
     def play_video(self, path, interruptible=False, enable_near_end=False):
         """Play one video to the end, or until the window is closed.
 
-        If interruptible, an incoming MQTT number also stops it.
+        If interruptible, an incoming scanned number also stops it.
         If enable_near_end, publish "1" to the enable topic once enable_seconds
         or less remain, and "0" when the video ends (however it ends).
         """
@@ -274,6 +295,9 @@ class Volcano:
                 if event.type == pygame.QUIT:
                     vid.stop()
                     self.quit_requested = True
+                elif event.type == pygame.KEYDOWN:
+                    self.on_scanner_key(event)
+            self.scanner_poll()
             if interruptible and not self.incoming.empty():
                 vid.stop()
             if vid.draw(win, (0, 0), force_draw=False):

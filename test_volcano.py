@@ -33,6 +33,7 @@ class FakeVideo:
         self.stopped = False
         self.current_size = (1, 1)
         self.duration = float(FakeVideo.FRAMES)
+        FakeVideo.current = self
 
     def get_pos(self):
         return float(self.frame)
@@ -325,7 +326,7 @@ class SeenNumbersFileTests(VolcanoTestCase):
 
 
 class ScannerTests(VolcanoTestCase):
-    """The USB QR scanner methods; they aren't wired into the event loop yet."""
+    """The USB QR scanner's key handling."""
 
     def type_keys(self, text, end="\r"):
         keys = {"\r": 13, "\t": 9, "enter": 1073741912}
@@ -340,33 +341,62 @@ class ScannerTests(VolcanoTestCase):
             numbers.append(self.app.incoming.get_nowait())
         return numbers
 
-    def test_typed_digits_then_enter_queue_a_number(self):
-        self.type_keys("12345")
-        self.assertEqual(self.received(), [12345])
+    def test_three_digits_queue_a_number_without_enter(self):
+        self.type_keys("105", end=None)
+        self.assertEqual(self.received(), [105])
 
-    def test_keypad_enter_and_tab_also_end_a_scan(self):
-        self.type_keys("7", end="enter")
-        self.type_keys("8", end="\t")
-        self.assertEqual(self.received(), [7, 8])
+    def test_enter_after_a_code_is_harmless(self):
+        self.type_keys("105")
+        self.type_keys("106", end="enter")
+        self.type_keys("107", end="\t")
+        self.assertEqual(self.received(), [105, 106, 107])
 
-    def test_nothing_queued_until_enter(self):
+    def test_leading_zeros_are_kept_as_the_same_number(self):
+        self.type_keys("007")
+        self.assertEqual(self.received(), [7])
+
+    def test_any_three_digits_are_accepted(self):
+        self.type_keys("000")
+        self.type_keys("999")
+        self.assertEqual(self.received(), [0, 999])
+
+    def test_short_code_is_rejected(self):
+        self.app.log = lambda value: None
+        self.type_keys("42")
+        self.assertEqual(self.received(), [])
+
+    def test_nothing_queued_while_a_code_is_incomplete(self):
         self.type_keys("42", end=None)
         self.assertEqual(self.received(), [])
 
     def test_non_numeric_scan_is_ignored(self):
-        self.type_keys("https://example.com")
-        self.type_keys("9")
+        self.app.log = lambda value: None
+        self.type_keys("abc")
+        self.type_keys("009")
         self.assertEqual(self.received(), [9])
 
     def test_empty_enter_is_ignored(self):
         self.type_keys("")
         self.assertEqual(self.received(), [])
 
+    def test_short_scan_without_enter_is_rejected_after_a_pause(self):
+        logged = []
+        self.app.log = logged.append
+        self.app.scanner_max_gap_seconds = 0.05
+        self.type_keys("10", end=None)
+        self.app.scanner_poll()
+        self.assertEqual(logged, [])  # still typing, as far as we know
+        time.sleep(0.1)
+        self.app.scanner_poll()
+        self.assertEqual(self.received(), [])
+        self.assertIn("rejected '10'", logged[0])
+
     def test_slow_stray_key_is_dropped_before_a_scan(self):
         self.app.scanner_max_gap_seconds = 0.05
+        self.app.log = lambda value: None
         self.type_keys("x", end=None)
         time.sleep(0.1)
-        self.type_keys("55")
+        self.type_keys("055")
         self.assertEqual(self.received(), [55])
 
     def test_scanned_number_goes_through_the_normal_flow(self):
@@ -376,7 +406,7 @@ class ScannerTests(VolcanoTestCase):
 
         def draw_and_scan(video, *args, **kwargs):
             if video.kind == "idle" and video.frame == 3:
-                self.type_keys("5")
+                self.type_keys("005")
             return original_draw(video, *args, **kwargs)
 
         FakeVideo.draw = draw_and_scan
@@ -429,6 +459,56 @@ class PlaybackTests(VolcanoTestCase):
 
     def test_numbers_queued_before_idle_starts_are_ignored(self):
         self.app.incoming.put(5)
+        self.assertEqual(self.step(), [("idle", "full"), ("bad", "full")])
+        self.assertEqual(self.app.seen_numbers, set())
+
+
+class ScannerPlaybackTests(VolcanoTestCase):
+    """Scans arrive as KEYDOWN events in play_video's event loop."""
+
+    def setUp(self):
+        super().setUp()
+        self.scans = {}  # (folder, frame) -> text the scanner types then
+        self.original_get = button.pygame.event.get
+        button.pygame.event.get = self.events
+
+    def tearDown(self):
+        button.pygame.event.get = self.original_get
+        super().tearDown()
+
+    def events(self):
+        video = FakeVideo.current
+        text = self.scans.pop((video.kind, video.frame), None)
+        if text is None:
+            return []
+        keys = [types.SimpleNamespace(type=button.pygame.KEYDOWN, key=ord(c), unicode=c) for c in text]
+        if self.send_enter:
+            keys.append(types.SimpleNamespace(type=button.pygame.KEYDOWN, key=13, unicode="\r"))
+        return keys
+
+    send_enter = True
+
+    def test_scan_without_enter_interrupts_idle(self):
+        # this scanner sends no Enter
+        self.send_enter = False
+        self.scans = {("idle", 3): "105"}
+        self.assertEqual(self.step(), [("idle", "cut"), ("good", "full")])
+        self.assertEqual(self.app.seen_numbers, {105})
+
+    def test_scan_interrupts_idle_and_plays_good(self):
+        self.scans = {("idle", 3): "042"}
+        self.assertEqual(self.step(), [("idle", "cut"), ("good", "full")])
+        self.assertEqual(self.app.seen_numbers, {42})
+
+    def test_repeated_scan_plays_recycled(self):
+        self.scans = {("idle", 3): "042"}
+        self.step()
+        self.scans = {("idle", 5): "042"}
+        self.assertEqual(self.step(), [("idle", "cut"), ("recycled", "full")])
+
+    def test_scan_during_follow_up_is_ignored(self):
+        self.scans = {("bad", 4): "042"}
+        self.assertEqual(self.step(), [("idle", "full"), ("bad", "full")])
         self.assertEqual(self.step(), [("idle", "full"), ("bad", "full")])
         self.assertEqual(self.app.seen_numbers, set())
 
@@ -514,10 +594,11 @@ class MqttConnectionReportTests(VolcanoTestCase):
         self.assertEqual(self.client.published, [])
         self.assertFalse(hasattr(self.client, "subscribed"))
 
-    def test_successful_connect_is_reported_and_subscribes(self):
+    def test_successful_connect_is_reported_and_does_not_subscribe(self):
+        # numbers come from the USB scanner now, not mqtt_topic
         self.app.on_connect(self.client, None, None, SUCCESS, None)
         self.assertEqual(self.logged, ["MQTT: connected to localhost:1883"])
-        self.assertEqual(self.client.subscribed, "test")
+        self.assertFalse(hasattr(self.client, "subscribed"))
 
     def test_unreachable_broker_is_reported(self):
         self.app.on_connect_fail(self.client, None)
