@@ -58,10 +58,9 @@ class Volcano:
         # numbers already scanned, kept across restarts; delete the file to start over
         self.seen_numbers_file = self.settings.get(CONFIG_SEEN_NUMBERS_FILE, fallback="seen_numbers.txt")
         self.seen_numbers = self.load_seen_numbers()
-        # scanned integers, filled from the USB QR scanner's key presses
-        # (or by the MQTT network thread, if on_connect subscribes to mqtt_topic)
+        # integers received from MQTT, filled by the MQTT network thread
         self.incoming = queue.Queue()
-        # USB QR scanner input (see "USB QR scanner" below)
+        # USB QR scanner input (see "USB QR scanner" below; not wired in)
         self.scanner_buffer = ""
         self.scanner_last_key_time = 0.0
         # a scanner types a whole code in a burst; a longer pause than this starts a new code
@@ -173,10 +172,8 @@ class Volcano:
         self.log(f"MQTT: connected to {self.mqtt_address()}")
         # (re)send the current enable state: "0" at startup, "1" if we reconnect near the end of an idle video
         self.publish_enable(self.enabled)
-        # Numbers now come from the USB QR scanner, so we don't subscribe.
-        # To take numbers from MQTT again, uncomment this (subscribing here
-        # means we resubscribe after every reconnect):
-        # client.subscribe(self.settings[CONFIG_MQTT_TOPIC])
+        # subscribing here means we resubscribe after every reconnect
+        client.subscribe(self.settings[CONFIG_MQTT_TOPIC])
 
     def on_connect_fail(self, client, userdata):
         self.log(f"MQTT: could not reach {self.mqtt_address()}. Check mqtt_host and mqtt_port. Retrying.")
@@ -214,15 +211,21 @@ class Volcano:
             return
         self.incoming.put(number)
 
-    # --- USB QR scanner ---------------------------------------------------
+    # --- USB QR scanner (not used) ----------------------------------------
     #
     # A USB QR scanner shows up as a keyboard: scanning a code "types" its digits
-    # and then usually presses Enter (a pause also ends a code, for scanners
-    # that send no Enter). play_video's event loop passes every KEYDOWN to
-    # on_scanner_key, which turns those key presses into numbers on
-    # self.incoming, the same queue MQTT numbers used to go into, so the rest
-    # of the program works unchanged. The enable "1"/"0" messages still go out
-    # over MQTT.
+    # and then usually presses Enter. A code ends after scanner_code_length
+    # digits, so a scanner that sends no Enter works too. These methods turn
+    # those key presses into numbers on self.incoming, the same queue MQTT
+    # numbers go into, so the rest of the program works unchanged. The enable
+    # "1"/"0" messages still go out over MQTT.
+    #
+    # To switch from MQTT to the scanner, in play_video's event loop add:
+    #     elif event.type == pygame.KEYDOWN:
+    #         self.on_scanner_key(event)
+    # and after that for loop (still inside the while loop):
+    #     self.scanner_poll()
+    # and, if MQTT should no longer deliver numbers, drop the subscribe in on_connect.
     #
     # pygame only gets key presses while its window has focus, which the
     # fullscreen video window normally does.
@@ -281,7 +284,7 @@ class Volcano:
     def play_video(self, path, interruptible=False, enable_near_end=False):
         """Play one video to the end, or until the window is closed.
 
-        If interruptible, an incoming scanned number also stops it.
+        If interruptible, an incoming MQTT number also stops it.
         If enable_near_end, publish "1" to the enable topic once enable_seconds
         or less remain, and "0" when the video ends (however it ends).
         """
@@ -295,9 +298,6 @@ class Volcano:
                 if event.type == pygame.QUIT:
                     vid.stop()
                     self.quit_requested = True
-                elif event.type == pygame.KEYDOWN:
-                    self.on_scanner_key(event)
-            self.scanner_poll()
             if interruptible and not self.incoming.empty():
                 vid.stop()
             if vid.draw(win, (0, 0), force_draw=False):

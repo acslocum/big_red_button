@@ -33,7 +33,6 @@ class FakeVideo:
         self.stopped = False
         self.current_size = (1, 1)
         self.duration = float(FakeVideo.FRAMES)
-        FakeVideo.current = self
 
     def get_pos(self):
         return float(self.frame)
@@ -326,7 +325,7 @@ class SeenNumbersFileTests(VolcanoTestCase):
 
 
 class ScannerTests(VolcanoTestCase):
-    """The USB QR scanner's key handling."""
+    """The USB QR scanner methods; they aren't wired into the event loop."""
 
     def type_keys(self, text, end="\r"):
         keys = {"\r": 13, "\t": 9, "enter": 1073741912}
@@ -463,56 +462,6 @@ class PlaybackTests(VolcanoTestCase):
         self.assertEqual(self.app.seen_numbers, set())
 
 
-class ScannerPlaybackTests(VolcanoTestCase):
-    """Scans arrive as KEYDOWN events in play_video's event loop."""
-
-    def setUp(self):
-        super().setUp()
-        self.scans = {}  # (folder, frame) -> text the scanner types then
-        self.original_get = button.pygame.event.get
-        button.pygame.event.get = self.events
-
-    def tearDown(self):
-        button.pygame.event.get = self.original_get
-        super().tearDown()
-
-    def events(self):
-        video = FakeVideo.current
-        text = self.scans.pop((video.kind, video.frame), None)
-        if text is None:
-            return []
-        keys = [types.SimpleNamespace(type=button.pygame.KEYDOWN, key=ord(c), unicode=c) for c in text]
-        if self.send_enter:
-            keys.append(types.SimpleNamespace(type=button.pygame.KEYDOWN, key=13, unicode="\r"))
-        return keys
-
-    send_enter = True
-
-    def test_scan_without_enter_interrupts_idle(self):
-        # this scanner sends no Enter
-        self.send_enter = False
-        self.scans = {("idle", 3): "105"}
-        self.assertEqual(self.step(), [("idle", "cut"), ("good", "full")])
-        self.assertEqual(self.app.seen_numbers, {105})
-
-    def test_scan_interrupts_idle_and_plays_good(self):
-        self.scans = {("idle", 3): "042"}
-        self.assertEqual(self.step(), [("idle", "cut"), ("good", "full")])
-        self.assertEqual(self.app.seen_numbers, {42})
-
-    def test_repeated_scan_plays_recycled(self):
-        self.scans = {("idle", 3): "042"}
-        self.step()
-        self.scans = {("idle", 5): "042"}
-        self.assertEqual(self.step(), [("idle", "cut"), ("recycled", "full")])
-
-    def test_scan_during_follow_up_is_ignored(self):
-        self.scans = {("bad", 4): "042"}
-        self.assertEqual(self.step(), [("idle", "full"), ("bad", "full")])
-        self.assertEqual(self.step(), [("idle", "full"), ("bad", "full")])
-        self.assertEqual(self.app.seen_numbers, set())
-
-
 class EnableTopicTests(VolcanoTestCase):
     """Idle videos are 10 one-second frames; enable_seconds is 3 in the test config."""
 
@@ -594,11 +543,10 @@ class MqttConnectionReportTests(VolcanoTestCase):
         self.assertEqual(self.client.published, [])
         self.assertFalse(hasattr(self.client, "subscribed"))
 
-    def test_successful_connect_is_reported_and_does_not_subscribe(self):
-        # numbers come from the USB scanner now, not mqtt_topic
+    def test_successful_connect_is_reported_and_subscribes(self):
         self.app.on_connect(self.client, None, None, SUCCESS, None)
         self.assertEqual(self.logged, ["MQTT: connected to localhost:1883"])
-        self.assertFalse(hasattr(self.client, "subscribed"))
+        self.assertEqual(self.client.subscribed, "test")
 
     def test_unreachable_broker_is_reported(self):
         self.app.on_connect_fail(self.client, None)
